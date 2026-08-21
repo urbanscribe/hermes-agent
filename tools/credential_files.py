@@ -402,6 +402,60 @@ def iter_skills_files(
     return result
 
 
+# Host-side config dirs outside HERMES_HOME that Docker sandboxes need.
+# MasterEmailer + himalaya live under ~/.config/ on the Mac mini and are
+# shared across OpenClaw and Hermes profiles.
+_HOST_SHARED_CONFIG_DIRS: tuple[str, ...] = (
+    "master-emailer",
+    "himalaya",
+)
+
+
+def _resolve_shared_services_home() -> Path:
+    """Resolve the Mac mini user home for OpenClaw/Hermes shared services.
+
+    MasterEmailer and himalaya live at ``<home>/.config/`` — outside both
+    ``HERMES_HOME`` and ``~/.openclaw/``.  Gateway/launchd can leave ``HOME``
+    empty or ``/``, which makes ``Path.home()`` point at the wrong place.
+    """
+    raw = os.environ.get("HOME", "").strip()
+    if raw and raw not in ("", "/"):
+        return Path(raw)
+    expanded = Path(os.path.expanduser("~"))
+    if expanded != Path("/"):
+        return expanded
+    # Firm default — matches profiles/investor/scripts/firm_paths.py
+    return Path(os.environ.get("HERMES_FIRM_HOME", "/Users/clawdbotte"))
+
+
+def get_host_shared_config_mounts(
+    container_home: str = "/root",
+) -> List[Dict[str, str]]:
+    """Return bind mounts for well-known host config dirs (e.g. MasterEmailer).
+
+    These paths live outside ``HERMES_HOME`` and cannot use the credential-file
+    registry, but Docker agents need them for outbound email.  Mounted read-only
+    at ``<container_home>/.config/<name>`` when the host directory exists.
+    """
+    mounts: List[Dict[str, str]] = []
+    host_home = _resolve_shared_services_home()
+    container_config = posixpath.join(container_home.rstrip("/"), ".config")
+    for name in _HOST_SHARED_CONFIG_DIRS:
+        host_dir = host_home / ".config" / name
+        if host_dir.is_dir():
+            mounts.append({
+                "host_path": str(host_dir.resolve()),
+                "container_path": posixpath.join(container_config, name),
+            })
+        else:
+            logger.debug(
+                "shared_config: skipping %s (not found under %s/.config/)",
+                name,
+                host_home,
+            )
+    return mounts
+
+
 # ---------------------------------------------------------------------------
 # Cache directory mounts (documents, images, audio, videos, screenshots)
 # ---------------------------------------------------------------------------

@@ -1015,6 +1015,7 @@ class DockerEnvironment(BaseEnvironment):
                 get_credential_file_mounts,
                 get_skills_directory_mount,
                 get_cache_directory_mounts,
+                get_host_shared_config_mounts,
             )
 
             for mount_entry in get_credential_file_mounts():
@@ -1085,7 +1086,28 @@ class DockerEnvironment(BaseEnvironment):
                     cache_mount["host_path"],
                     cache_mount["container_path"],
                 )
-        except Exception as e:
+        
+            # MasterEmailer + himalaya config live on the host at ~/.config/
+            # (outside HERMES_HOME).  Mount after /root so the subpath overlays
+            # the persistent sandbox home bind mount.
+            for shared_mount in get_host_shared_config_mounts():
+                src = Path(shared_mount["host_path"])
+                if not src.is_dir():
+                    logger.warning(
+                        "Docker: skipping shared config mount — source is not a directory: %s",
+                        src,
+                    )
+                    continue
+                volume_args.extend([
+                    "-v",
+                    f"{shared_mount['host_path']}:{shared_mount['container_path']}:ro",
+                ])
+                logger.info(
+                    "Docker: mounting shared host config %s -> %s",
+                    shared_mount["host_path"],
+                    shared_mount["container_path"],
+                )
+except Exception as e:
             logger.debug("Docker: could not load credential file mounts: %s", e)
 
         # Egress credential-injection proxy (iron-proxy) — when configured,

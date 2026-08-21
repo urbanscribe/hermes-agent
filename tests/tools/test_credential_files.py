@@ -625,3 +625,43 @@ class TestMasterCredentialStoresAreNeverMountable:
             assert cf.get_credential_file_mounts() == []
         rec = next(r for r in caplog.records if "read guard raised" in r.message)
         assert rec.exc_info is not None, "traceback must be attached (logger.exception)"
+
+
+class TestHostSharedConfigMounts:
+    def test_returns_existing_dirs(self, tmp_path, monkeypatch):
+        from tools.credential_files import get_host_shared_config_mounts
+
+        home = tmp_path / "user"
+        (home / ".config" / "master-emailer").mkdir(parents=True)
+        (home / ".config" / "himalaya").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+
+        mounts = get_host_shared_config_mounts(container_home="/root")
+        paths = {m["container_path"]: m["host_path"] for m in mounts}
+        assert "/root/.config/master-emailer" in paths
+        assert "/root/.config/himalaya" in paths
+
+    def test_skips_missing_dirs(self, tmp_path, monkeypatch):
+        from tools.credential_files import get_host_shared_config_mounts
+
+        home = tmp_path / "user"
+        (home / ".config").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+
+        assert get_host_shared_config_mounts() == []
+
+    def test_empty_home_falls_back(self, tmp_path, monkeypatch):
+        from tools.credential_files import get_host_shared_config_mounts
+
+        firm = tmp_path / "firm"
+        (firm / ".config" / "master-emailer").mkdir(parents=True)
+        monkeypatch.setenv("HOME", "/")
+        monkeypatch.setenv("HERMES_FIRM_HOME", str(firm))
+        # Path.expanduser("~") may still resolve; force firm path via empty expand
+        monkeypatch.setattr(
+            "tools.credential_files.Path.home",
+            classmethod(lambda cls: Path("/")),
+        )
+
+        mounts = get_host_shared_config_mounts()
+        assert any(m["container_path"].endswith("master-emailer") for m in mounts)
