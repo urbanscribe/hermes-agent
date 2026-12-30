@@ -19,6 +19,7 @@ _HERMES_CORE_TOOLS = [
     "browser_vault",  # rides with the browser; deferred by default (tools.tool_search.defer)
     "text_to_speech",
     "todo_list", "memory",
+    "read_saved_output",  # LOCAL PATCH 2026-12-28 mend 7: every lane can read its saved large answers
     "session_search",
     "clarify",
     "execute_code", "delegate_task",
@@ -118,11 +119,11 @@ TOOLSETS = {
     "file": _ts(
         "File manipulation tools: read, write, patch (with fuzzy matching), and "
         "search (content + files)",
-        ["read_file", "write_file", "patch", "search_files"],
+        ["read_file", "write_file", "patch", "search_files", "read_saved_output"],
     ),
     "tts": _ts("Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI", ["text_to_speech"]),
     "todo": _ts("Task planning and tracking for multi-step work", ["todo_list"]),
-    "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory"]),
+    "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory", "read_saved_output"]),
     "context_engine": _ts("Runtime tools exposed by the active context engine"),
     "session_search": _ts("Search and recall past conversations with summarization", ["session_search"]),
     "connections": _ts("Remote connector discovery, execution, and account authorization", ["manage_connections"]),
@@ -148,6 +149,7 @@ TOOLSETS = {
         platforms=frozenset({"desktop"}),
     ),
     "clarify": _ts("Ask the user clarifying questions (multiple-choice or open-ended)", ["clarify"]),
+    "saved_output": _ts("LOCAL PATCH mend 7: read a saved large tool answer (read-only, own spillover folder)", ["read_saved_output"]),
     "code_execution": _ts("Run Python scripts that call tools programmatically (reduces LLM round trips)", ["execute_code"]),
     "delegation": _ts("Spawn subagents with isolated context for complex subtasks", ["delegate_task"]),
     "kanban": _ts(

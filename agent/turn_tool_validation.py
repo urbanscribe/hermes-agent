@@ -100,6 +100,32 @@ def validate_tool_calls(
 
     # Repair mismatched tool names before validating (model hallucinations).
     repaired_ids = set()
+    # LOCAL PATCH 2026-12-28 mend 10b (pressure test fe7bc5402a4c): a call by the EXACT name of a tool
+    # that tool_search holds back for this session is passed on through tool_call (same scope check,
+    # schema probe and hooks as a tool_call the model wrote), instead of "Tool X does not exist".
+    _deferred_in_scope = None
+    for tc in tool_calls:
+        if tc.function.name not in valid_names and "tool_call" in valid_names:
+            if _deferred_in_scope is None:
+                try:
+                    from agent.tool_executor import _tool_search_scoped_names
+                    _deferred_in_scope = _tool_search_scoped_names(agent)
+                except Exception:
+                    _deferred_in_scope = frozenset()
+            if tc.function.name in _deferred_in_scope:
+                import json as _json
+                try:
+                    _raw = tc.function.arguments
+                    _args = _json.loads(_raw) if isinstance(_raw, str) and _raw.strip() else (_raw or {})
+                except (TypeError, ValueError):
+                    _args = None
+                if isinstance(_args, dict):
+                    _orig = tc.function.name
+                    tc.function.name = "tool_call"
+                    tc.function.arguments = _json.dumps({"calls": [{"name": _orig, "arguments": _args}]},
+                                                        ensure_ascii=False)
+                    logger.info("mend 10b: held-back tool %s called by name; passed on via tool_call", _orig)
+                    repaired_ids.add(id(tc))
     for tc in tool_calls:
         if tc.function.name not in valid_names:
             repaired = agent._repair_tool_call(tc.function.name)

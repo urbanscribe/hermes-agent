@@ -3058,6 +3058,9 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    # LOCAL PATCH 2026-12-28 mend 5: set by cron.run_audit when the run lost its tools.
+    audit_status: Optional[str] = None
+    audit: Optional[dict] = None
 
 
 def _save_compose_deliver(
@@ -3387,6 +3390,9 @@ def _run_one_job_body(
 
         from cron.scheduler_bookkeeping import fail_empty_response
         fail_empty_response(d, final_response)
+        # LOCAL PATCH 2026-12-28 mend 5: a run that lost its tools is booked incomplete, its seat told once.
+        from cron.run_audit import audit_completed_run
+        audit_completed_run(d, _deferred_agents)
 
         if _fire_claim_ownership_lost():
             # #105861: the claim check is one sample; a miss AFTER a completed delivery must not

@@ -457,6 +457,8 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
     available_sources = _available_source_summary(catalog)
+    from tools.mcp_down_notice import down_notice  # LOCAL PATCH 2026-12-28 mend 9
+    down = down_notice()
     for position, query in enumerate(queries):
         corpus = catalog + remote_entries[position]
         hits = search_catalog(corpus, query, limit=limit)
@@ -471,10 +473,14 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
                 "are connected and their tools remain available. Retry "
                 "tool_search with the service name plus a concrete action or "
                 "object before concluding the capability is unavailable.")
+            if down:  # LOCAL PATCH mend 9: never claim a dead server's tools are there
+                group["hint"] = ("No match among the connected sources above. " + down)
         results.append(group)
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
     payload: dict[str, Any] = {"queries": queries, "total_available": len(catalog) + remote_count,
                                "results": results, "tools": tools_map}
+    if down:  # LOCAL PATCH 2026-12-28 mend 9
+        payload["not_connected"] = down
     if hosted_failure:
         payload["connectors"] = connectors_unavailable(hosted_failure, verb="searched")
     _record_search_metric(current_tool_defs, catalog=catalog, hits=len(tools_map),
@@ -535,6 +541,11 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
     if not_found:
         result["not_found"] = not_found
         result["hint"] = "Names in not_found are not currently available. Re-run tool_search to refresh."
+    from tools.mcp_down_notice import down_notice  # LOCAL PATCH 2026-12-28 mend 9
+    if (down := down_notice()):
+        result["not_connected"] = down
+        if not_found:
+            result["hint"] = "Names in not_found are not currently available. " + down
     if errors:
         result["errors"] = errors
     if hosted_failure:

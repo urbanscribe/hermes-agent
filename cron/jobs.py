@@ -2405,6 +2405,9 @@ def _record_run_outcome(
         "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
     cancelled = status == "cancelled"  # an operator stop is not a failure
     job["last_error"] = None if success or cancelled else error
+    if status == "incomplete":  # LOCAL PATCH 2026-12-28 mend 5: ran, but lost its tools (cron/run_audit.py)
+        job["last_error"] = error
+        job["last_failure"] = {"at": now, "detail": error or "run incomplete"}
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.

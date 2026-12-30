@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import re
 from typing import Any, Callable, Dict, Optional
 
 from agent.message_metadata import append_message
@@ -103,6 +104,47 @@ def _absorb_continuation_fragments(final_response: Any, parts: Any, messages: An
     return _join_truncated_parts([*parts, (final_response, False)]), True
 
 
+# ---- LOCAL PATCH 2026-12-28 mend 12 -------------------------------------------------------------
+_UNCHECKED_NUDGE = ("You have checked nothing. Check each statement in the question and each fact you rest on, "
+                    "then answer.")
+_NO_TOOL_STEP = re.compile(r"\b(call|use) no tools?\b|\bno tool calls?\b|\bwithout (calling|using) (any )?tools?\b", re.I)
+_DECISION = re.compile(r"\b(we|you|the desk|the firm|our heads?) (passed|decided|called|rated|sold|bought)\b|"
+                       r"\bpassed on\b|\bour (call|verdict|view|pass|decision|position|thesis)\b|\bverdicts?\b|"
+                       r"\bresearch heads?\b|\bstored (call|decision|verdict)\b", re.I)
+_TICKER = re.compile(r"\$[A-Z]{1,5}\b|\b[A-Z]{2,5}\b")
+_NOT_TICKER = frozenset("""AI API CEO CFO COO CTO ET EST EDT UTC USA US UK EU OK PM AM IPO ETF SEC FDA GDP CPI
+    FOMC EPS PE EV FCF YTD QOQ YOY TTM MCP KB PDF URL ID NO YES TODO FYI ASAP NB PS VS IT TV HQ R D Q
+    JSON HTML CSV LLM GPU CPU RAM SSD OS IRS DOJ FTC NYSE NASDAQ""".split())
+
+
+def _names_company_or_decision(text: str) -> bool:
+    if _DECISION.search(text):
+        return True
+    return any(tok.lstrip("$") not in _NOT_TICKER for tok in _TICKER.findall(text))
+
+
+def _unchecked_answer(agent: Any, messages: Any, user_message: Any, final_response: Any, tool_rows: int) -> bool:
+    """mend 12: True when this answer should be sent back once. Exempt: guard off, no tools, a tool was
+    used this turn or earlier in the session (facts checked before), a step told to call no tool,
+    [SILENT], a nudge already sent this turn, or a message that names no company and no decision."""
+    import os as _os
+    try:
+        if _os.environ.get("HERMES_UNCHECKED_GUARD") != "1" or not agent.valid_tool_names or tool_rows:
+            return False
+        text = str(user_message or "")
+        reply = (final_response or "").strip()
+        if not text or reply == "[SILENT]" or _NO_TOOL_STEP.search(text):
+            return False
+        if any((m.get("role") == "tool") for m in messages if isinstance(m, dict)):
+            return False  # the session already checked facts with tools
+        if any(isinstance(m, dict) and m.get("role") == "user" and m.get("content") == _UNCHECKED_NUDGE
+               for m in messages):
+            return False  # at most once
+        return _names_company_or_decision(text)
+    except Exception:
+        return False
+
+
 def finish_text_response(
     agent: Any, *, assistant_message: Any, response: Any, finish_reason: Any, messages: Any,
     api_messages: Any, conversation_history: Any, api_call_count: Any, user_message: Any,
@@ -175,6 +217,23 @@ def finish_text_response(
     # Unmute: _mute_post_response from a housekeeping tool turn must not silence
     # empty-response warnings on the final response path.
     agent._mute_post_response = False
+
+    # LOCAL PATCH 2026-12-18 (mini maintainer): some models (deepseek-v4.1-flash) answer an ordinary
+    # message with only the interrupt placeholder ("[response interrupted]") as a clean stop. That is no
+    # answer: switch to the next model in the fallback chain instead of showing it (no retries: it repeats).
+    if (isinstance(final_response, str) and agent._fallback_chain
+            and agent._strip_think_blocks(final_response).strip().lower()
+            in ("[response interrupted]", "[interrupt: no assistant output for this turn]")):
+        logger.warning("Placeholder-only reply from %s on %s — switching to fallback", agent.model, agent.provider)
+        if agent._try_activate_fallback():
+            from agent.conversation_loop import _sync_failover_system_message
+            from agent.turn_context_compaction import _refund_api_call
+            active_system_prompt = _sync_failover_system_message(agent, api_messages, active_system_prompt)
+            agent._buffer_diagnostic_status(f"↻ Switched to fallback: {agent.model} ({agent.provider})")
+            _preflight_compression_blocked = False
+            api_call_count = _refund_api_call(agent, api_call_count)
+            final_response = None
+            return _verdict("continue")
 
     # Think-block-only / empty content: recovery path.
     if not agent._has_content_after_think_block(final_response):
@@ -263,6 +322,11 @@ def finish_text_response(
         _continuation_kind = "ack"
     else:
         _continuation_kind = None
+    # LOCAL PATCH 2026-12-28 mend 12 (pressure test d871dd97433a): one "unchecked" continuation when a
+    # session asked about a named company or a stored decision answers with no tool call. Off unless
+    # HERMES_UNCHECKED_GUARD=1 (sealed copies only until the checker marks the run).
+    if _continuation_kind is None and _unchecked_answer(agent, messages, user_message, final_response, _tool_rows):
+        _continuation_kind = "unchecked"
     if _continuation_kind:
         if _continuation_kind == "stall":
             logger.info(
@@ -270,6 +334,9 @@ def finish_text_response(
                 "intent with no tool calls — re-prompting to act "
                 "(%d/2)", codex_ack_continuations + 1,
             )
+        elif _continuation_kind == "unchecked":
+            logger.info("mend 12: answer about a named company/decision with no tool call this turn - "
+                        "sending it back once")
         elif _continuation_kind == "degenerate":
             logger.warning(
                 "Degenerate final: %d-char fragment %r ended the turn after %d tool result(s) — "
@@ -288,6 +355,7 @@ def finish_text_response(
             "role": "user",
             "content": (
                 _DEGENERATE_FINAL_NUDGE if _continuation_kind == "degenerate"
+                else _UNCHECKED_NUDGE if _continuation_kind == "unchecked"
                 else _CODEX_ACK_CONTINUATION_NUDGE
             ),
         })

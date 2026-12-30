@@ -261,5 +261,11 @@ def not_deferrable_error(name: str, session_tool_names: Optional[Iterable[str]] 
         candidates = []
     hint = (f" Did you mean {', '.join(repr(c) for c in candidates)}?" if candidates
             else " Use tool_search to find the exact name.")
+    try:  # LOCAL PATCH 2026-12-28 mend 9: say when the tool's server is down instead of sending a search
+        from tools.mcp_down_notice import down_notice
+        down = down_notice()
+    except Exception:
+        down = None
     return (f"'{name}' is not a known tool name. Deferred tools must be invoked through tool_call "
-            f"by the exact name tool_search returns (e.g. mcp__<server>__{{tool}}).{hint}")
+            f"by the exact name tool_search returns (e.g. mcp__<server>__{{tool}}).{hint}"
+            + (f" {down}" if down else ""))

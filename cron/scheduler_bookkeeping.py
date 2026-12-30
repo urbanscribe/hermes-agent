@@ -84,6 +84,11 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         mark_kwargs["expected_fire_owner"] = fire_owner
     if d.blocked_config:
         mark_kwargs["status"] = "blocked_config"
+    if getattr(d, "audit_status", None) and d.success:  # LOCAL PATCH 2026-12-28 mend 5
+        mark_kwargs["status"] = d.audit_status
+        if getattr(d, "audit", None):
+            from cron.jobs import update_job
+            update_job(job["id"], {"last_audit": d.audit})
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)

@@ -13,7 +13,9 @@ import inspect
 import logging
 import queue
 import re
+import sys
 import threading
+import traceback
 import time
 import types
 from dataclasses import dataclass
@@ -183,6 +185,9 @@ class _QueuedPluginEvent:
 _HOOK_CALLBACK_TIMEOUT_SECS = 30.0
 _MAX_HOOK_CALLBACK_TIMEOUT_SECS = 600.0
 _HOOK_SKIPPED = object()  # returned by _run_hook_callback_bounded on skip/timeout
+# LOCAL PATCH 2026-12-28 mend 4 (pressure test 42fcd8572784): a timeout is told apart from a skip, so a
+# fail-closed hook's call is tried once more instead of being refused at once.
+_HOOK_TIMED_OUT = object()
 
 
 def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional[str]:
@@ -305,7 +310,12 @@ class PluginDispatchMixin:
             try:
                 if use_timeout:
                     ret = self._run_hook_callback_bounded(hook_name, cb, kwargs, timeout)
-                    if ret is _HOOK_SKIPPED:
+                    if ret is _HOOK_TIMED_OUT and fail_closed:
+                        # LOCAL PATCH mend 4: one slow guard call must not cost the call; try once more.
+                        logger.warning("Hook '%s' callback %s: trying it once more for this call",
+                                       hook_name, getattr(cb, "__name__", repr(cb)))
+                        ret = self._run_hook_callback_bounded(hook_name, cb, kwargs, timeout, attempt=1)
+                    if ret is _HOOK_SKIPPED or ret is _HOOK_TIMED_OUT:
                         if failed is not None:
                             failed.append(cb)
                         if fail_closed:  # policy hook: fail closed with a block directive
@@ -348,7 +358,7 @@ class PluginDispatchMixin:
             surface, hook_name, callback_name, exc, surface.lower(), ", ".join(sorted(kwargs)) or "no fields")
 
     def _run_hook_callback_bounded(
-        self, hook_name: str, cb: Callable, kwargs: dict[str, Any], timeout: float
+        self, hook_name: str, cb: Callable, kwargs: dict[str, Any], timeout: float, attempt: int = 0
     ) -> Any:
         """Run one callback on a daemon worker with a wall-clock cap; ``_HOOK_SKIPPED`` when
         suppressed, still running for this call id, over the abandoned-worker cap, timed out
@@ -359,11 +369,17 @@ class PluginDispatchMixin:
         # so that key stays coarse. The gate must instead tell CONCURRENT CALLS apart.
         suppression_key = (hook_name, id(cb))
         gate_key = (*suppression_key, _hook_call_identity(kwargs, hook_name))
+        if attempt:  # LOCAL PATCH mend 4: the retry is its own worker, not "still running"
+            gate_key = (*gate_key, attempt)
         token = object()
         with self._hook_timeout_lock:
             suppressed_until = self._hook_timeout_suppressed_until.get(suppression_key)
             if (gate_key in self._hook_running_callbacks
-                    or (suppressed_until is not None and suppressed_until > time.monotonic())):
+                    or (suppressed_until is not None and suppressed_until > time.monotonic()
+                        # LOCAL PATCH mend 4: a fail-closed guard is not suppressed for 60 s after one
+                        # timeout (that refused every later call of the run); each new call gets its own
+                        # try, and the abandoned-worker cap below still stops a hung guard.
+                        and hook_name not in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS)):
                 logger.warning(
                     "Hook '%s' callback %s skipped after previous "
                     "timeout or while still running", hook_name, callback_name)
@@ -430,7 +446,12 @@ class PluginDispatchMixin:
                     self._hook_abandoned.setdefault(suppression_key, set()).add(gate_key)
             logger.warning(
                 "Hook '%s' callback %s timed out after %gs — skipping", hook_name, callback_name, timeout)
-            return _HOOK_SKIPPED
+            # LOCAL PATCH mend 4: name what the worker waits on, so the next fault report has a cause.
+            frame = sys._current_frames().get(thread.ident or -1)
+            where = "".join(traceback.format_stack(frame)[-10:]).rstrip() if frame is not None else "(worker ended)"
+            logger.warning("Hook '%s' callback %s (%s) worker still running after %gs, waiting in:\n%s",
+                           hook_name, callback_name, getattr(cb, "__module__", "unknown plugin"), timeout, where)
+            return _HOOK_TIMED_OUT
         if "exc" in failure:
             raise failure["exc"]
         return outcome.get("value")

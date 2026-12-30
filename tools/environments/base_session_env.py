@@ -187,7 +187,9 @@ def _wrap_command_script(
         'export AI_AGENT="${AI_AGENT:-hermes-agent}" HERMES_AGENT="${HERMES_AGENT:-true}"',
         'export GIT_PAGER="${GIT_PAGER:-cat}" PAGER="${PAGER:-cat}"',
         # ``--`` keeps hyphen-prefixed directory names from being parsed as options.
-        f"builtin cd -- {quoted_cwd} || exit 126",
+        # LOCAL PATCH 2026-12-29 (alex-dev-desk#1412/1415/1474/1477/1478/1479): a fresh sandbox no longer has the
+        # remembered folder; "|| exit 126" then killed EVERY later command, even the mkdir meant to recreate it.
+        f"builtin cd -- {quoted_cwd} 2>/dev/null || {{ echo \"[hermes] the working folder \"{quoted_cwd}\" is gone (fresh sandbox); this command runs in $HOME\" >&2; builtin cd -- \"$HOME\" 2>/dev/null || builtin cd /; }}",
         _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'",
         "__hermes_ec=$?",
         "umask 077"]

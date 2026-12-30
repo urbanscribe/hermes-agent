@@ -258,6 +258,7 @@ def x_search_tool(
             "success": True, "provider": "xai", "credential_source": source, "tool": "x_search",
             "model": payload["model"], "query": query.strip(), "answer": _extract_response_text(data),
             "citations": citations, "inline_citations": inline_citations, "degraded": degraded,
+            "usage": data.get("usage"), "response_id": data.get("id"),  # LOCAL PATCH: x_search_ledger cost/usage fields
             "degraded_reason": (
                 f"no citations returned despite filters: {', '.join(active_filters)}" if degraded else None
             ),

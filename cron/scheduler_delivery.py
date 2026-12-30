@@ -1823,7 +1823,83 @@ def _unresolved_delivery_outcome(job: dict, for_failure: bool) -> Optional[str]:
     return msg
 
 
+# LOCAL PATCH (Mac mini maintainer, owner-approved 2026-12-04; re-apply after `hermes update`, see
+# documentation/notes/2026-05-29-hermes-agent-local-customizations.md): a cron job's text that is a context-compaction
+# handoff, a tool transcript, a traceback, desk status lines, or simply too long never reaches a person's chat. It goes
+# to ~/.hermes/logs/delivery_guard.log instead. (12-04 07:03: an 18,240-character compaction dump reached the owner.)
+_GUARD_MAX_CHARS = 60000   # the real morning packet runs ~30-40k chars; compaction dumps are caught by their markers
+_GUARD_PATTERNS = (   # a dump: the whole text is held back
+    "[CONTEXT COMPACTION", "Earlier turns were compacted", "## Historical Task Snapshot", "Traceback (most recent call last)",
+    "<tool_call", '"tool_calls"', "[tool: ",
+)
+_GUARD_STATUS = (   # desk status inside a real report: only those lines are removed
+    "lock FREE", "lock HELD", "INBOX 0", "score id=", "memo_storage DOWN", "email lane dead", "memo_linker_overrides.json",
+    "MasterEmailer still ABSENT", "MasterEmailer ABSENT", "MCP 1/", "activity.jsonl",
+)
+
+
+def _guard_strip(content: str) -> tuple[str, list]:
+    keep, cut = [], []
+    for line in (content or "").split("\n"):
+        (cut if any(p in line for p in _GUARD_STATUS) else keep).append(line)
+    return "\n".join(keep), cut
+
+
+def _guard_reason(content: str) -> Optional[str]:
+    text = content or ""
+    if len(text) > _GUARD_MAX_CHARS:
+        return f"too long ({len(text)} chars > {_GUARD_MAX_CHARS})"
+    for pat in _GUARD_PATTERNS:
+        if pat in text:
+            return f"system text ({pat!r})"
+    return None
+
+
+def _guard_log(job: dict, content: str, reason: str) -> None:
+    import json as _json, datetime as _dt
+    try:
+        import pathlib as _pl
+        log = _pl.Path.home() / ".hermes" / "logs" / "delivery_guard.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(_json.dumps({"at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"), "job": job.get("name") or job.get("id"),
+                                  "job_id": job.get("id"), "reason": reason, "chars": len(content or ""), "head": (content or "")[:400]}) + "\n")
+    except Exception:  # noqa: BLE001 - the guard never breaks delivery bookkeeping
+        pass
+
+
 def _deliver_result(
+    job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
+) -> Optional[str]:
+    _why = _guard_reason(content)
+    if _why:   # local patch 2026-12-04: held back, logged, reported as handled (no retry, no failure notice)
+        _guard_log(job, content, _why)
+        logger.warning("cron delivery guard held back job %s: %s", job.get("id"), _why)
+        job["_delivery_guard_blocked"] = _why
+        return None
+    content, _cut = _guard_strip(content)
+    if _cut:
+        _guard_log(job, "\n".join(_cut), f"status lines removed ({len(_cut)})")
+        if not content.strip():
+            return None
+    # local patch 2026-12-05 (owner: fix the tools that create ALL reports): the shared owner text gate
+    # (~/.config/master-emailer/owner_text_gate.py, same words as the mail gate) on every Telegram delivery.
+    # Status-only text is held like a guard block; machinery lines are cut; both logged to delivery_guard.log.
+    if "telegram" in str(job.get("deliver") or "").lower():
+        try:
+            import pathlib as _pl, sys as _sys
+            _sys.path.insert(0, str(_pl.Path.home() / ".config" / "master-emailer"))
+            import owner_text_gate as _otg
+            content, _c2, _drop = _otg.gate(content, "telegram", source=f"cron:{job.get('name') or job.get('id')}")
+            if _drop:
+                job["_delivery_guard_blocked"] = _drop
+                return None
+        except Exception:  # noqa: BLE001 - the gate never breaks delivery
+            pass
+    return _deliver_result_unguarded(job, content, adapters, loop, for_failure=for_failure)
+
+
+def _deliver_result_unguarded(
     job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
 ) -> Optional[str]:
     """Deliver job output to the configured target(s). With ``adapters``/``loop`` (gateway

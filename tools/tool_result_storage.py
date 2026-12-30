@@ -347,6 +347,65 @@ def _pageable_text(content: str) -> str:
     return f"{text}\n\n{_ENVELOPE_METADATA_TAG}\n{metadata}\n{_ENVELOPE_METADATA_CLOSING_TAG}\n"
 
 
+# LOCAL PATCH (openclaw-hermes-maintainer, 2026-12-26, alex-dev-desk#1111 / alex_newfinance#2237):
+# a scheduled run with a few tool calls could not use a 40-50 KB memory_recall answer: the preview
+# showed half of one hit, and the notice pointed it at execute_code, which cron and -q block. Two
+# changes, neither loosens a gate: (1) a JSON result shaped {"hits": [{"text": ...}, ...]} gets a
+# one-line-per-hit digest at the TOP of the saved file, and the preview grows to hold it (capped);
+# (2) where execute_code is blocked, the notice no longer suggests it. Re-apply after hermes update.
+_DIGEST_PREVIEW_CAP = 8000
+_DIGEST_TEXT_CHARS = 420
+
+
+def _hits_digest(text: str) -> str | None:
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    hits = payload.get("hits") if isinstance(payload, dict) else None
+    if not isinstance(hits, list) or not hits or not all(isinstance(h, dict) for h in hits):
+        return None
+    lines = []
+    for n, hit in enumerate(hits, 1):
+        body = hit.get("text")
+        if not isinstance(body, str):
+            return None
+        body = " ".join(body.split())
+        if len(body) > _DIGEST_TEXT_CHARS:
+            body = body[:_DIGEST_TEXT_CHARS].rstrip() + " [...]"
+        when = str(hit.get("observed_at") or hit.get("known_at") or "")[:10]
+        tags = " ".join(str(x) for x in (hit.get("layer"), hit.get("kind"), hit.get("strength"),
+                                         hit.get("entity"), when, str(hit.get("id") or "")[:8]) if x)
+        lines.append(f"{n}. [{tags}] {body}")
+    extra = [f"{k}: {payload[k]}" for k in ("strong_count", "message") if k in payload]
+    return ("DIGEST (one line per hit, text cut at %d chars; the full JSON follows below):\n"
+            % _DIGEST_TEXT_CHARS) + "\n".join(lines + extra) + "\n=== FULL RESULT ===\n"
+
+
+def _execute_code_blocked_here() -> bool:
+    """True when this session is unattended (cron, -q, unattended platform) and its mode is not
+    'approve', i.e. execute_code would answer BLOCKED. Never raises."""
+    try:
+        from tools.approval import _unattended_contexts
+        return any(ctx.mode() != "approve" for ctx in _unattended_contexts())
+    except Exception:
+        return False
+
+
+def _relined_json(text: str) -> str:
+    """LOCAL PATCH 2026-12-26 (alex-dev-desk#1158): a saved result whose text is one very long JSON
+    line cannot be paged by read_file (the line is cut). Re-emit the leading JSON value one member
+    per line; any text after it is kept as it was."""
+    t = text.lstrip()
+    if not t or t[0] not in "{[" or "\n" in t[:4000] or len(t) < 4000:
+        return text
+    try:
+        obj, end = json.JSONDecoder().raw_decode(t)
+    except ValueError:
+        return text
+    return json.dumps(obj, indent=1, ensure_ascii=False) + t[end:]
+
+
 def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     """Write content into the sandbox via env.execute(); True on success. Content goes through
     stdin, not the command string: Linux ``MAX_ARG_STRLEN`` caps one argv element at 128 KB,
@@ -389,7 +448,7 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
 
 
 def _build_persisted_message(preview: str, has_more: bool, original_size: int,
-                             file_path: str) -> str:
+                             file_path: str, in_sandbox: bool = False) -> str:
     """Build the <persisted-output> replacement block."""
     size_kb = original_size / 1024
     size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
@@ -397,13 +456,28 @@ def _build_persisted_message(preview: str, has_more: bool, original_size: int,
         f"{PERSISTED_OUTPUT_TAG}\n"
         f"This tool result was too large ({original_size:,} characters, {size_str}).\n"
         f"Full output saved to: {file_path}\n"
-        "Use the read_file tool with offset and limit to access specific sections of this output.\n"
-        "Recovery: page through the saved file with read_file (offset/limit) or "
-        "process it with execute_code — do NOT re-request the same data from the "
-        "remote API; the archive is kept while this session's transcript references "
+        # LOCAL PATCH 2026-12-28 mends 7+8 (pressure test 74ebaea29a6a): name the reader every session has,
+        # and say how much of the answer has been seen.
+        "Read it with the read_saved_output tool: file=<the path above>, offset/limit to read a part, "
+        "pattern to search it (read_file works too where you have it).\n"
+        f"You have seen {len(preview):,} of {original_size:,} characters. Do not state a list or a count from "
+        "this answer until you have read or searched the rest.\n"
+        + ("Recovery: page through the saved file with read_saved_output (offset/limit); execute_code is "
+           "blocked in this unattended run, so do not try it"
+           + ("; to parse it, run python3 on this path with the terminal tool, which runs inside "
+              "your sandbox" if in_sandbox else "")
+           + " — do NOT re-request the same data from the "
+           if _execute_code_blocked_here() else
+           "Recovery: page through the saved file with read_saved_output (offset/limit) or "
+           "process it with execute_code — do NOT re-request the same data from the ")
+        + "remote API; the archive is kept while this session's transcript references "
         "it. If it is missing, inspect the current state before retrying — the call "
         "that produced it may already have taken effect.\n\n"
-        f"Preview (first {len(preview)} chars):\n"
+        # LOCAL PATCH 2026-12-26 (#1167, #2329, #2334): seats json.load()ed the file and failed on the text around it.
+        + ("To parse it as JSON in code: t=open(path).read(); t=t.split('=== FULL RESULT ===\\n')[-1]; "
+           "obj=json.JSONDecoder().raw_decode(t, t.index('{'))[0] (text may follow the JSON).\n\n"
+           if preview.lstrip().startswith(("DIGEST", "{", "[")) else "")
+        + f"Preview (first {len(preview)} chars):\n"
         + preview + ("\n..." if has_more else "")
         + f"\n{PERSISTED_OUTPUT_CLOSING_TAG}")
 
@@ -432,17 +506,38 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     # The size decision above stays on the raw inline result (that is what cost context); the file
     # and the preview carry the pageable text inside an MCP envelope (#90426).
     persisted_content = _pageable_text(content)
+    if persisted_content is not content:  # only text unwrapped from an envelope; opaque JSON stays verbatim
+        persisted_content = _relined_json(persisted_content)
     filename = _safe_result_filename(tool_use_id)
-    preview, has_more = generate_preview(persisted_content, max_chars=config.preview_size)
+    digest = _hits_digest(persisted_content)
+    if digest:
+        persisted_content = digest + persisted_content
+        preview_cap = min(max(config.preview_size, len(digest)), _DIGEST_PREVIEW_CAP)
+    else:
+        preview_cap = config.preview_size
+    preview, has_more = generate_preview(persisted_content, max_chars=preview_cap)
 
     def _persisted(path: str, host_suffix: str = "") -> str:
         logger.info("Persisted large tool result: %s (%s, %d chars -> %s%s)",
                     tool_name, tool_use_id, len(persisted_content), path, host_suffix)
-        return _build_persisted_message(preview, has_more, len(persisted_content), path)
+        return _build_persisted_message(preview, has_more, len(persisted_content), path,
+                                        in_sandbox=bool(host_suffix))
 
     # Always persist host-side first: cache/spillover is the single canonical home.
     host_path = _write_to_spillover(persisted_content, filename)
     host_side = _is_host_side_env(env)
+    if env is None and host_path is not None:
+        # LOCAL PATCH 2026-12-26 (#1208, #2321, #2327, #2275): a result that arrives before this
+        # process has started its sandbox was labelled with the HOST path; on a docker/modal profile
+        # the later read_file runs in the sandbox, misses it and calls it "expired". Name the path
+        # the profile's backend will see (unchanged for host-side backends).
+        try:
+            from tools.credential_files import to_agent_visible_cache_path
+            visible = to_agent_visible_cache_path(host_path)
+        except Exception:
+            visible = host_path
+        if visible != host_path:
+            return _persisted(visible, f" [host: {host_path}]")
     if host_side and host_path is not None:
         return _persisted(host_path)
     if not host_side:

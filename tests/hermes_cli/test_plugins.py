@@ -1481,12 +1481,35 @@ class TestForceReloadSymmetry:
         mgr._hook_timeout_suppression_seconds = 0.2
         mgr._hooks["pre_tool_call"] = [guard]
 
-        blocked = [{"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE}]
-        assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-a") == blocked
-        assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-b") == blocked  # in window
+        # LOCAL PATCH 2026-12-28 mend 4: the timed-out call is tried once more (the second fire
+        # decides), and a later call is not refused inside a suppression window.
+        assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-a") == []
+        assert len(starts) == 2
+        assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-b") == []  # in window
         time.sleep(0.3)  # suppression window passes; the first worker is still hung
         assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id="call-c") == []
-        assert len(starts) == 2
+        assert len(starts) == 4
+        hold.set()
+
+    def test_hung_guard_still_fails_closed(self, monkeypatch):
+        """LOCAL PATCH mend 4: a guard that never answers still blocks: both tries time out,
+        and at the abandoned-worker cap the call is refused without a new worker."""
+        from hermes_cli.plugins import _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
+
+        monkeypatch.setattr("hermes_cli.plugins._resolve_hook_callback_timeout", lambda: 0.1)
+        hold = threading.Event()
+        starts = []
+
+        def guard(**_kwargs):
+            starts.append(1)
+            hold.wait(timeout=10.0)
+
+        mgr = PluginManager()
+        mgr._hooks["pre_tool_call"] = [guard]
+        blocked = [{"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE}]
+        for call in ("call-a", "call-b", "call-c"):
+            assert mgr.invoke_hook("pre_tool_call", tool_name="read_file", tool_call_id=call) == blocked
+        assert len(starts) == 3  # cap of 3 hung workers: call-b's retry and call-c start none
         hold.set()
 
     def test_worker_finishing_at_timeout_does_not_leave_phantom_abandoned_entry(self, monkeypatch):

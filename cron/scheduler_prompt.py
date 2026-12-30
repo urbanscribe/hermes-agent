@@ -354,15 +354,23 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
+    # Mend 10 (2026-12-28): the guide this job needs, read live by code, at the very top of the message.
+    from cron import guide_block as _guide_block
+    guide_text = _guide_block.block_for_job(job)
+    if guide_text:
+        has_injected_data = True
     prompt = _CRON_HINT + _run_time_line() + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
+        prompt = guide_text + prompt
         return _scan_assembled_cron_prompt(
             prompt, job, has_skills=False, has_injected_data=has_injected_data,
             user_prompt=user_prompt,
         )
 
     parts = _load_cron_skill_parts(job, skill_names)
+    if guide_text:
+        parts.insert(0, guide_text)
     stable_prefix = None
     if prompt:
         from agent.skill_commands import append_user_instruction
